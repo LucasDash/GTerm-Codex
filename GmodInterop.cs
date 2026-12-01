@@ -168,10 +168,16 @@ namespace GTerm
             {
                 using Process process = Process.GetProcessById((int)processId);
                 if (process.HasExited) return false;
-                using Process? selected = GetGmodProcess();
-                if (selected?.Id != process.Id) return false;
 
-                return TargetRoot == null || IsTargetExecutable(GetGmodExecutablePath(process), TargetRoot);
+                // An explicit root can intentionally host multiple GMod processes.
+                // Accept any exact supported executable from that installation.
+                if (TargetRoot != null)
+                    return IsTargetExecutable(GetGmodExecutablePath(process), TargetRoot);
+
+                // Automatic detection has no trusted root, so accept only the selected
+                // top-level game process and reject same-image Chromium subprocesses.
+                using Process? selected = GetGmodProcess();
+                return selected?.Id == process.Id;
             }
             catch (ArgumentException) { return false; }
             catch (InvalidOperationException) { return false; }
