@@ -66,10 +66,39 @@ namespace GTerm
             return null;
         }
 
-        private static bool IsWineGmodProcess(Process process) => GetWineGmodExecutablePath(process) != null;
+        private static string? GetNativeGmodExecutablePath(Process process)
+        {
+            if (OperatingSystem.IsWindows()) return null;
+
+            try
+            {
+                string? executablePath = process.GetExecutablePath();
+                if (string.IsNullOrWhiteSpace(executablePath)) return null;
+
+                string executableName = Path.GetFileName(executablePath);
+                bool isNativeExecutable = OperatingSystem.IsMacOS()
+                    ? executableName is "gmod" or "hl2_osx" or "srcds" or "srcds_run"
+                    : executableName is "gmod" or "hl2_linux" or "srcds" or "srcds_linux" or "srcds_run";
+
+                return isNativeExecutable ? Path.GetFullPath(executablePath) : null;
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.WriteLine($"Could not resolve native GMod process {process.Id}: ", ex.Message);
+                return null;
+            }
+        }
+
+        private static bool IsWineGmodProcess(Process process)
+            => GetNativeGmodExecutablePath(process) == null && GetWineGmodExecutablePath(process) != null;
 
         private static string? GetGmodExecutablePath(Process process)
-            => GetWineGmodExecutablePath(process) ?? process.GetExecutablePath();
+        {
+            string? nativePath = GetNativeGmodExecutablePath(process);
+            if (nativePath != null) return nativePath;
+
+            return GetWineGmodExecutablePath(process) ?? process.GetExecutablePath();
+        }
 
         private static Process? SelectPrimaryProcess(IEnumerable<Process> candidates)
         {
@@ -418,13 +447,16 @@ namespace GTerm
         {
             string moduleName = "gmsv_gterm_";
             using Process? runningGmod = GetGmodProcess();
-            bool runningUnderWine = runningGmod != null && IsWineGmodProcess(runningGmod);
+            bool runningNativeGmod = runningGmod != null && GetNativeGmodExecutablePath(runningGmod) != null;
+            bool runningUnderWine = !runningNativeGmod && runningGmod != null && IsWineGmodProcess(runningGmod);
             bool windowsClientAtRoot = installRoot != null &&
                 (File.Exists(Path.Combine(installRoot, "bin", "win64", "gmod.exe")) ||
                  File.Exists(Path.Combine(installRoot, "bin", "gmod.exe")) ||
                  File.Exists(Path.Combine(installRoot, "gmod.exe")) ||
                  File.Exists(Path.Combine(installRoot, "gmod_win64.exe")));
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || IsGmodRunningWithProton() || runningUnderWine || windowsClientAtRoot)
+            bool preferWindowsClient = !runningNativeGmod &&
+                (IsGmodRunningWithProton() || runningUnderWine || windowsClientAtRoot);
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || preferWindowsClient)
             {
                 moduleName += isX64 ? "win64" : "win32";
             }
