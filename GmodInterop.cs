@@ -11,11 +11,12 @@ namespace GTerm
     internal class GmodInterop
     {
         private const string GMOD_ID = "4000";
+        private static readonly string[] WineGmodExecutables = ["gmod_win64.exe", "gmod.exe"];
         private static string? TargetRoot;
 
         private static string[] TargetExecutables => OperatingSystem.IsWindows()
             ? ["srcds_console_win64.exe", "srcds_win64.exe", "srcds_console.exe", "srcds.exe", "bin/win64/gmod.exe", "gmod.exe"]
-            : ["srcds_run", "srcds", "gmod"];
+            : ["srcds_run", "srcds", "gmod", "bin/win64/gmod.exe", "gmod.exe", "gmod_win64.exe"];
 
         private static bool IsTargetExecutable(string? executable, string root)
         {
@@ -24,20 +25,144 @@ namespace GTerm
             return TargetExecutables.Any(name => Path.GetFullPath(Path.Combine(root, name)).Equals(executable, comparison));
         }
 
-        private static Process? GetGmodProcess()
+        private static string? GetWineGmodExecutablePath(Process process)
         {
-            if (TargetRoot == null) return Process.GetProcessesByName("gmod").FirstOrDefault();
-            string[] names = ["srcds_console_win64", "srcds_win64", "srcds_console", "srcds", "gmod"];
-            foreach (string name in names)
+            if (OperatingSystem.IsWindows()) return null;
+
+            try
             {
-                foreach (Process process in Process.GetProcessesByName(name))
+                string processName = process.ProcessName;
+                string[] executableNames = WineGmodExecutables
+                    .Where(name => string.Equals(name, processName, StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(Path.GetFileNameWithoutExtension(name), processName, StringComparison.OrdinalIgnoreCase))
+                    .ToArray();
+                if (executableNames.Length == 0 && !string.Equals(processName, "gmod", StringComparison.OrdinalIgnoreCase))
+                    return null;
+
+                string? workingDirectory = process.GetWorkingDirectory();
+                if (string.IsNullOrWhiteSpace(workingDirectory)) return null;
+                if (executableNames.Length == 0) executableNames = WineGmodExecutables;
+
+                string[] directories =
+                [
+                    workingDirectory,
+                    Path.Combine(workingDirectory, "bin", "win64"),
+                    Path.Combine(workingDirectory, "win64"),
+                    Path.Combine(workingDirectory, "bin"),
+                ];
+
+                foreach (string directory in directories)
+                foreach (string name in executableNames)
                 {
-                    string? executable = process.GetExecutablePath();
-                    if (IsTargetExecutable(executable, TargetRoot))
-                        return process;
-                    process.Dispose();
+                    string candidate = Path.Combine(directory, name);
+                    if (File.Exists(candidate)) return Path.GetFullPath(candidate);
                 }
             }
+            catch (Exception ex)
+            {
+                LocalLogger.WriteLine($"Could not resolve Wine GMod process {process.Id}: ", ex.Message);
+            }
+
+            return null;
+        }
+
+        private static string? GetNativeGmodExecutablePath(Process process)
+        {
+            if (OperatingSystem.IsWindows()) return null;
+
+            try
+            {
+                string? executablePath = process.GetExecutablePath();
+                if (string.IsNullOrWhiteSpace(executablePath)) return null;
+
+                string executableName = Path.GetFileName(executablePath);
+                bool isNativeExecutable = OperatingSystem.IsMacOS()
+                    ? executableName is "gmod" or "hl2_osx" or "srcds" or "srcds_run"
+                    : executableName is "gmod" or "hl2_linux" or "srcds" or "srcds_linux" or "srcds_run";
+
+                return isNativeExecutable ? Path.GetFullPath(executablePath) : null;
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.WriteLine($"Could not resolve native GMod process {process.Id}: ", ex.Message);
+                return null;
+            }
+        }
+
+        private static bool IsWineGmodProcess(Process process)
+            => GetNativeGmodExecutablePath(process) == null && GetWineGmodExecutablePath(process) != null;
+
+        private static string? GetGmodExecutablePath(Process process)
+        {
+            string? nativePath = GetNativeGmodExecutablePath(process);
+            if (nativePath != null) return nativePath;
+
+            return GetWineGmodExecutablePath(process) ?? process.GetExecutablePath();
+        }
+
+        private static Process? SelectPrimaryProcess(IEnumerable<Process> candidates)
+        {
+            Process[] processes = candidates.ToArray();
+            if (processes.Length == 0) return null;
+
+            Process? primary = null;
+            if (OperatingSystem.IsWindows() || OperatingSystem.IsLinux())
+            {
+                HashSet<int> candidateIds = processes.Select(process => process.Id).ToHashSet();
+                foreach (Process process in processes)
+                {
+                    using Process? parent = process.GetParent();
+                    if (parent == null || !candidateIds.Contains(parent.Id))
+                    {
+                        primary = process;
+                        break;
+                    }
+                }
+            }
+
+            primary ??= processes[0];
+            foreach (Process process in processes)
+                if (!ReferenceEquals(process, primary)) process.Dispose();
+
+            return primary;
+        }
+
+        private static Process? GetGmodProcess()
+        {
+            if (TargetRoot == null)
+            {
+                Process? namedProcess = SelectPrimaryProcess(Process.GetProcessesByName("gmod"));
+                if (namedProcess != null) return namedProcess;
+
+                if (!OperatingSystem.IsWindows())
+                {
+                    List<Process> wineProcesses = [];
+                    foreach (Process process in Process.GetProcesses())
+                    {
+                        if (IsWineGmodProcess(process)) wineProcesses.Add(process);
+                        else process.Dispose();
+                    }
+
+                    return SelectPrimaryProcess(wineProcesses);
+                }
+
+                return null;
+            }
+
+            string[] names = ["srcds_console_win64", "srcds_win64", "srcds_console", "srcds", "gmod", "gmod_win64", "gmod.exe"];
+            foreach (string name in names)
+            {
+                List<Process> matching = [];
+                foreach (Process process in Process.GetProcessesByName(name))
+                {
+                    if (IsTargetExecutable(GetGmodExecutablePath(process), TargetRoot)) matching.Add(process);
+                    else process.Dispose();
+                }
+
+                Process? selected = SelectPrimaryProcess(matching);
+                if (selected != null) return selected;
+            }
+
             return null;
         }
 
@@ -58,7 +183,11 @@ namespace GTerm
         /// Whether Garry's Mod is running at all. Distinguishes "not launched" from "launched but the
         /// GTerm module has not connected yet", which need different advice.
         /// </summary>
-        internal static bool IsGmodRunning() => GetGmodProcess() != null;
+        internal static bool IsGmodRunning()
+        {
+            using Process? process = GetGmodProcess();
+            return process != null;
+        }
 
         /// <summary>Verify the actual named-pipe server against the selected GMod installation.</summary>
         internal static bool IsExpectedGmodProcess(uint processId)
@@ -68,16 +197,16 @@ namespace GTerm
             {
                 using Process process = Process.GetProcessById((int)processId);
                 if (process.HasExited) return false;
-                string? executable = process.GetExecutablePath();
-                if (TargetRoot != null) return IsTargetExecutable(executable, TargetRoot);
 
-                // Auto-detection may find a browser subprocess before the game.
-                // Compare the actual server's executable with the selected image
-                // instead of requiring an arbitrary first process with that name.
+                // An explicit root can intentionally host multiple GMod processes.
+                // Accept any exact supported executable from that installation.
+                if (TargetRoot != null)
+                    return IsTargetExecutable(GetGmodExecutablePath(process), TargetRoot);
+
+                // Automatic detection has no trusted root, so accept only the selected
+                // top-level game process and reject same-image Chromium subprocesses.
                 using Process? selected = GetGmodProcess();
-                string? selectedExecutable = selected?.GetExecutablePath();
-                StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-                return executable != null && selectedExecutable != null && executable.Equals(selectedExecutable, comparison);
+                return selected?.Id == process.Id;
             }
             catch (ArgumentException) { return false; }
             catch (InvalidOperationException) { return false; }
@@ -223,10 +352,10 @@ namespace GTerm
                 // push this in priority
                 // fallback for installations from steamcmd and other weird things
                 // this will require gmod restart
-                Process? gmodProcess = GetGmodProcess();
+                using Process? gmodProcess = GetGmodProcess();
                 if (gmodProcess != null)
                 {
-                    string? path = gmodProcess.GetExecutablePath()?.Replace('\\', '/');
+                    string? path = GetGmodExecutablePath(gmodProcess)?.Replace('\\', '/');
                     if (path != null)
                     {
                         if (toBin)
@@ -235,9 +364,12 @@ namespace GTerm
                             return true;
                         }
 
-                        int index = path.IndexOf("GarrysMod");
-                        gmodPath = Path.Combine(path[..index], "GarrysMod");
-                        return true;
+                        string? installRoot = FindGmodRoot(path);
+                        if (installRoot != null)
+                        {
+                            gmodPath = installRoot;
+                            return true;
+                        }
                     }
                 }
 
@@ -297,10 +429,34 @@ namespace GTerm
             return Path.Combine(baseDir, candidates[^1]);
         }
 
-        private static string GetBinaryFileName(bool isX64)
+        private static string? FindGmodRoot(string executablePath)
+        {
+            DirectoryInfo? directory = new FileInfo(executablePath).Directory;
+            while (directory != null)
+            {
+                if (File.Exists(Path.Combine(directory.FullName, "garrysmod", "lua", "includes", "init.lua")))
+                    return directory.FullName;
+
+                directory = directory.Parent;
+            }
+
+            return null;
+        }
+
+        private static string GetBinaryFileName(bool isX64, string? installRoot = null)
         {
             string moduleName = "gmsv_gterm_";
-            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || IsGmodRunningWithProton())
+            using Process? runningGmod = GetGmodProcess();
+            bool runningNativeGmod = runningGmod != null && GetNativeGmodExecutablePath(runningGmod) != null;
+            bool runningUnderWine = !runningNativeGmod && runningGmod != null && IsWineGmodProcess(runningGmod);
+            bool windowsClientAtRoot = installRoot != null &&
+                (File.Exists(Path.Combine(installRoot, "bin", "win64", "gmod.exe")) ||
+                 File.Exists(Path.Combine(installRoot, "bin", "gmod.exe")) ||
+                 File.Exists(Path.Combine(installRoot, "gmod.exe")) ||
+                 File.Exists(Path.Combine(installRoot, "gmod_win64.exe")));
+            bool preferWindowsClient = !runningNativeGmod &&
+                (IsGmodRunningWithProton() || runningUnderWine || windowsClientAtRoot);
+            if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows) || preferWindowsClient)
             {
                 moduleName += isX64 ? "win64" : "win32";
             }
@@ -353,9 +509,9 @@ namespace GTerm
             }
         }
 
-        private static async Task<bool> InstallBinary(bool isX64, string luaBinPath, ModuleRealm realm, bool skipUpdate)
+        private static async Task<bool> InstallBinary(bool isX64, string luaBinPath, ModuleRealm realm, bool skipUpdate, string installRoot)
         {
-            string moduleName = GetBinaryFileName(isX64);
+            string moduleName = GetBinaryFileName(isX64, installRoot);
             string targetModuleFilePath = Path.Combine(luaBinPath, realm == ModuleRealm.Client ?moduleName.Replace("gmsv_", "gmcl_") : moduleName);
             bool exists = File.Exists(targetModuleFilePath);
             if (exists && skipUpdate) return false;
@@ -409,12 +565,12 @@ namespace GTerm
                     {
                         try
                         {
-                            if (await InstallBinary(isX64, luaBinPath, config.ModuleRealm, config.SkipModuleUpdate))
+                            if (await InstallBinary(isX64, luaBinPath, config.ModuleRealm, config.SkipModuleUpdate, baseGmodPath))
                                 modifiedGameFiles = true;
                         }
                         catch (Exception ex)
                         {
-                            LocalLogger.WriteLine($"Could not install {GetBinaryFileName(isX64)}: ", ex.Message);
+                            LocalLogger.WriteLine($"Could not install {GetBinaryFileName(isX64, baseGmodPath)}: ", ex.Message);
                         }
                     }
                 }
@@ -430,9 +586,10 @@ namespace GTerm
                 {
                     LocalLogger.WriteLine("Installation complete!");
 
-                    if (GetGmodProcess() != null)
+                    using (Process? runningGmod = GetGmodProcess())
                     {
-                        AnsiConsole.MarkupLine("[white on red]Garry's Mod needs to be restarted for GTerm to work properly.[/]");
+                        if (runningGmod != null)
+                            AnsiConsole.MarkupLine("[white on red]Garry's Mod needs to be restarted for GTerm to work properly.[/]");
                     }
                 }
 

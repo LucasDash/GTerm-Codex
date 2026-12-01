@@ -32,6 +32,12 @@ SteamCMD login, see [the isolated SteamCMD helper](tools/steamcmd/README.md).
 Preparing the dedicated server does not establish a GTerm connection or change
 the owner's installed client.
 
+## Windows client through Wine
+On Linux and macOS, GTerm can attach to an already-running Windows GMod client
+under Wine by resolving `gmod_win64.exe` or `gmod.exe` from the process working
+directory. It installs the matching Windows client module. Start the game
+through Steam or Wine first; GTerm does not launch or configure Wine.
+
 ## In case GTerm does NOT detect your Garry's Mod CLIENT installation
 - Download the latest [release of `gterm`](https://github.com/Earu/GTerm/tree/master/prebuilt-bins).
 - Move the `.dll` (even on macos/linux!) under `GarrysMod/garrysmod/lua/bin` (if the `bin` folder doesnt exist, create it).
