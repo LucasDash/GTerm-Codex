@@ -47,11 +47,44 @@ namespace GTerm.Extensions
             }
         }
 
-        public static Process? GetParent(this Process process) {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Windows)) return null;
+        public static string? GetWorkingDirectory(this Process process)
+        {
+            try
+            {
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.OSX))
+                    return MacExtensions.GetWorkingDirectory(process.Id);
 
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                    return File.ResolveLinkTarget($"/proc/{process.Id}/cwd", returnFinalTarget: true)?.FullName;
+
+                return null;
+            }
+            catch (Exception ex)
+            {
+                LocalLogger.WriteLine($"Failed to get working directory for process {process.Id}: {ex.Message}");
+                return null;
+            }
+        }
+
+        public static Process? GetParent(this Process process) {
             try {
-                return ParentProcessUtilities.GetParentProcess(process.Handle);
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Windows))
+                    return ParentProcessUtilities.GetParentProcess(process.Handle);
+
+                if (RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                {
+                    string stat = File.ReadAllText($"/proc/{process.Id}/stat");
+                    int commandEnd = stat.LastIndexOf(')');
+                    if (commandEnd < 0) return null;
+
+                    string[] fields = stat[(commandEnd + 1)..].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (fields.Length < 2 || !int.TryParse(fields[1], out int parentId) || parentId <= 0)
+                        return null;
+
+                    return Process.GetProcessById(parentId);
+                }
+
+                return null;
             }
             catch (Exception ex)
             {
