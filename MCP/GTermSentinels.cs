@@ -19,6 +19,8 @@ namespace GTerm.MCP
         internal const string Shot = "SHOT";
         internal const string ToolResult = "TOOLRES";
         internal const string Relay = "RELAY";
+        internal const string TransferAck = "XACK";
+        internal const string TransferChunk = "XDATA";
 
         private const string Prefix = "<<GTERM:";
         private const string HeaderEnd = ">>";

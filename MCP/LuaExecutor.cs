@@ -108,6 +108,15 @@ namespace GTerm.MCP
 
         private static readonly TimeSpan OrphanAge = TimeSpan.FromMinutes(2);
 
+        // Source's Cbuf_AddText buffer is much smaller than the native module frame cap. Keep each
+        // console frame short enough for the Lua command, file append and size acknowledgement.
+        private const int RemoteScriptChunkChars = 100;
+        private const int RemoteScriptChunksPerBatch = 1;
+        private const int RemotePayloadChunkChars = 1800;
+        private const int MaxRemoteScriptBytes = 512 * 1024;
+        private const int MaxRemoteConsoleFrameBytes = 500;
+        private const int MaxRemoteConsoleCommandBytes = 255;
+
         private const string TracebackFn = "__gterm_tb";
 
         private const string TracebackHandler =
@@ -164,6 +173,9 @@ namespace GTerm.MCP
         {
             if (string.IsNullOrWhiteSpace(path))
                 return GameFileResult.Fail("Path cannot be empty");
+
+            if (realm == LuaRealm.Server)
+                return await ReadRemoteGameFileAsync(path, searchPath, maxBytes, collectionWindowMs, cancellationToken);
 
             if (!GmodInterop.TryGetGmodPath(out string gmodPath, false))
                 return GameFileResult.Fail("Could not find Garry's Mod installation path");
@@ -241,6 +253,9 @@ namespace GTerm.MCP
         /// </summary>
         public async Task<RelayResult> RunWithRelayAsync(Func<string, string> buildLua, LuaRealm realm, int maxBytes, int? collectionWindowMs = null, CancellationToken cancellationToken = default)
         {
+            if (realm == LuaRealm.Server)
+                return await RunWithRemoteRelayAsync(buildLua, maxBytes, collectionWindowMs, cancellationToken);
+
             if (!GmodInterop.TryGetGmodPath(out string gmodPath, false))
                 return RelayResult.Fail("Could not find Garry's Mod installation path");
 
@@ -394,6 +409,395 @@ namespace GTerm.MCP
             return false;
         }
 
+        private async Task<LuaScriptResult> RunRemoteServerScriptAsync(
+            string luaSource,
+            IReadOnlyCollection<string> completionMarkers,
+            int? collectionWindowMs,
+            CancellationToken cancellationToken,
+            IReadOnlyCollection<string>? earlyExitMarkers)
+        {
+            byte[] source = Encoding.UTF8.GetBytes(Guard(luaSource));
+            if (source.Length > MaxRemoteScriptBytes)
+                return Failed($"Server-realm Lua is {source.Length / 1024} KB; the remote transfer limit is {MaxRemoteScriptBytes / 1024} KB.");
+
+            string encoded = Convert.ToBase64String(source);
+            string nonce = Guid.NewGuid().ToString("N");
+            // file.Write/file.Append reject unknown extensions in GMod's DATA path. Keep the
+            // encoded transport payload in a permitted text file; it exists only on the game host.
+            string remotePath = $"gterm/x{nonce}.txt";
+            bool serverWillDeleteTransfer = false;
+
+            try
+            {
+                int batchCount = (encoded.Length + RemoteScriptChunkChars * RemoteScriptChunksPerBatch - 1)
+                    / (RemoteScriptChunkChars * RemoteScriptChunksPerBatch);
+                int sentChars = 0;
+
+                for (int batch = 0; batch < batchCount; batch++)
+                {
+                    StringBuilder frame = new();
+                    int chunksThisBatch = Math.Min(RemoteScriptChunksPerBatch,
+                        (encoded.Length - sentChars + RemoteScriptChunkChars - 1) / RemoteScriptChunkChars);
+
+                    for (int chunkIndex = 0; chunkIndex < chunksThisBatch; chunkIndex++)
+                    {
+                        int count = Math.Min(RemoteScriptChunkChars, encoded.Length - sentChars);
+                        string chunk = encoded.Substring(sentChars, count);
+                        bool firstChunk = sentChars == 0;
+                        if (firstChunk)
+                            frame.Append("lua_run do file.CreateDir(\"gterm\") file.Write(")
+                                .Append(GTermSentinels.LuaLiteral(remotePath)).Append(", ")
+                                .Append(GTermSentinels.LuaLiteral(chunk)).AppendLine(") end");
+                        else
+                            frame.Append("lua_run file.Append(")
+                                .Append(GTermSentinels.LuaLiteral(remotePath)).Append(", ")
+                                .Append(GTermSentinels.LuaLiteral(chunk)).AppendLine(")");
+
+                        sentChars += count;
+                    }
+
+                    string ackMarker = $"{GTermSentinels.TransferAck}_{nonce}_{batch}";
+                    frame.Append("lua_run ").Append(GTermSentinels.LuaEmit(ackMarker,
+                        $"tostring(file.Size({GTermSentinels.LuaLiteral(remotePath)}, \"DATA\"))"));
+
+                    string frameText = frame.ToString();
+                    bool commandTooLong = frameText.Split(Environment.NewLine, StringSplitOptions.RemoveEmptyEntries)
+                        .Any(line => Encoding.UTF8.GetByteCount(line) > MaxRemoteConsoleCommandBytes);
+                    if (Encoding.UTF8.GetByteCount(frameText) > MaxRemoteConsoleFrameBytes || commandTooLong)
+                        return Failed("Server Lua upload frame exceeds the safe engine console limits.");
+
+                    CommandResult upload = await this.Collector.ExecuteCommandAsync(
+                        frameText,
+                        customCollectionWindowMs: 1000,
+                        completionMarkers: [ackMarker],
+                        firstOutputGraceMs: 1500,
+                        cancellationToken: cancellationToken,
+                        logLabel: $"Uploading server Lua transfer {batch + 1}/{batchCount}");
+
+                    if (!upload.Success)
+                        return Failed(upload.Error ?? $"Server Lua upload batch {batch + 1} failed");
+
+                    if (!upload.TryGetSentinel(ackMarker, out Sentinel ack)
+                        || !long.TryParse(ack.Payload, out long remoteSize)
+                        || remoteSize != sentChars)
+                        return Failed($"Server Lua upload batch {batch + 1} was not acknowledged (expected {sentChars} encoded bytes).");
+                }
+
+                string command = $"lua_run {BuildRemoteScriptInvoker(remotePath)}";
+                if (Encoding.UTF8.GetByteCount(command) > MaxRemoteConsoleCommandBytes)
+                    return Failed("Server Lua execution command exceeds the safe engine command argument limit.");
+
+                IReadOnlyCollection<string> completion = [.. completionMarkers, GTermSentinels.LuaErr];
+                IReadOnlyCollection<string> earlyExit = [.. earlyExitMarkers ?? completionMarkers, GTermSentinels.LuaErr];
+                CommandResult result = await this.Collector.ExecuteCommandAsync(
+                    command,
+                    collectionWindowMs,
+                    earlyExit,
+                    cancellationToken: cancellationToken,
+                    logLabel: "Executing transferred server Lua");
+
+                bool executed = result.Success && result.Sentinels.Any(s => completion.Contains(s.Marker));
+                serverWillDeleteTransfer = executed;
+
+                if (!result.Success)
+                    return Failed(result.Error ?? "Server Lua execution command failed");
+
+                return new LuaScriptResult
+                {
+                    Success = true,
+                    Executed = executed,
+                    FileName = Path.GetFileName(remotePath),
+                    Realm = LuaRealm.Server,
+                    Output = result.Output,
+                    Sentinels = result.Sentinels,
+                    CollectionDurationMs = result.CollectionDurationMs,
+                };
+            }
+            catch (OperationCanceledException)
+            {
+                return Failed("Server Lua transfer was cancelled");
+            }
+            catch (Exception ex)
+            {
+                return Failed($"Exception during server Lua transfer: {ex.Message}");
+            }
+            finally
+            {
+                if (!serverWillDeleteTransfer)
+                    await TryDeleteRemoteTransferAsync(remotePath);
+            }
+        }
+
+        private async Task TryDeleteRemoteTransferAsync(string remotePath)
+        {
+            try
+            {
+                string marker = $"{GTermSentinels.TransferAck}_CLEAN_{Guid.NewGuid():N}";
+                string command = $"lua_run do file.Delete({GTermSentinels.LuaLiteral(remotePath)}) "
+                    + GTermSentinels.LuaEmit(marker, "\"deleted\"") + " end";
+                await this.Collector.ExecuteCommandAsync(
+                    command,
+                    customCollectionWindowMs: 500,
+                    completionMarkers: [marker],
+                    firstOutputGraceMs: 500,
+                    cancellationToken: CancellationToken.None,
+                    logLabel: "Cleaning up incomplete server Lua transfer");
+            }
+            catch
+            {
+                // Best effort only; the next transfer uses a fresh nonce and never reads this file.
+            }
+        }
+
+        private async Task<GameFileResult> ReadRemoteGameFileAsync(
+            string path,
+            string searchPath,
+            int maxBytes,
+            int? collectionWindowMs,
+            CancellationToken cancellationToken)
+        {
+            string chunkMarker = $"{GTermSentinels.TransferChunk}_{Guid.NewGuid():N}";
+            LuaScriptResult run = await RunScriptAsync(
+                BuildRemoteReadGameFile(path, searchPath, maxBytes, chunkMarker), LuaRealm.Server,
+                [GTermSentinels.GameFile], collectionWindowMs, cancellationToken);
+
+            if (!run.Success)
+                return GameFileResult.Fail(run.Error ?? "Read command failed");
+            if (run.TryGetLuaError(out string luaError))
+                return GameFileResult.Fail($"Lua error in the reader: {luaError}");
+            if (!run.TryGetSentinel(GTermSentinels.GameFile, out Sentinel sentinel))
+                return new GameFileResult { Outcome = GameFileOutcome.NotExecuted };
+
+            try
+            {
+                JObject info = JObject.Parse(sentinel.Payload);
+                if (!(info["read"]?.Value<bool>() ?? false))
+                    return new GameFileResult { Outcome = GameFileOutcome.NotReadable };
+
+                long size = info["size"]?.Value<long>() ?? 0;
+                int encodedLength = info["encoded"]?.Value<int>() ?? 0;
+                int transferredBytes = info["transferred"]?.Value<int>() ?? 0;
+                long encodedLimit = ((Math.Max(0L, maxBytes) + 1 + 2) / 3) * 4;
+                if (!TryDecodeRemotePayload(run.Sentinels, chunkMarker, encodedLength, encodedLimit, out byte[] data, out string error))
+                    return GameFileResult.Fail($"The server read the file but its transfer was incomplete: {error}");
+                if (data.Length != transferredBytes)
+                    return GameFileResult.Fail("The server file transfer length did not match its acknowledgement.");
+
+                int keep = Math.Min(Math.Max(maxBytes, 0), data.Length);
+                bool truncated = size > maxBytes;
+                bool binary = LooksBinary(data, keep);
+                return new GameFileResult
+                {
+                    Outcome = GameFileOutcome.Ok,
+                    Content = Encoding.UTF8.GetString(data, 0, keep),
+                    Size = size,
+                    Truncated = truncated,
+                    LooksBinary = binary,
+                };
+            }
+            catch (Exception ex)
+            {
+                return GameFileResult.Fail($"Could not decode the server file transfer: {ex.Message}");
+            }
+        }
+
+        private async Task<RelayResult> RunWithRemoteRelayAsync(
+            Func<string, string> buildLua,
+            int maxBytes,
+            int? collectionWindowMs,
+            CancellationToken cancellationToken)
+        {
+            string nonce = Guid.NewGuid().ToString("N");
+            string relayRel = $"gterm/relay_{nonce}.txt";
+            string endMarker = $"XEND_{nonce}";
+            string chunkMarker = $"{GTermSentinels.TransferChunk}_{nonce}";
+
+            try
+            {
+                // Keep early returns inside the builder's own block so the relay readback still
+                // runs after a package loader reports a refusal.
+                string source = "do\n" + buildLua(relayRel) + "\nend\n"
+                    + BuildRemoteRelayReadback(relayRel, maxBytes, endMarker, chunkMarker);
+                LuaScriptResult run = await RunScriptAsync(source, LuaRealm.Server, [endMarker], collectionWindowMs,
+                    cancellationToken, earlyExitMarkers: [endMarker]);
+
+                if (!run.Success)
+                    return RelayResult.Fail(run.Error ?? "Relay command failed");
+                if (run.TryGetLuaError(out string luaError))
+                    return new RelayResult { Outcome = RelayOutcome.Refused, Error = $"Lua error: {luaError}" };
+                if (!run.TryGetSentinel(GTermSentinels.Relay, out Sentinel relay))
+                    return new RelayResult { Outcome = RelayOutcome.NotExecuted };
+
+                JObject relayInfo = JObject.Parse(relay.Payload);
+                if (!(relayInfo["ok"]?.Value<bool>() ?? false))
+                    return new RelayResult
+                    {
+                        Outcome = RelayOutcome.Refused,
+                        Error = relayInfo["err"]?.ToString() ?? "the script reported a failure",
+                    };
+
+                if (!run.TryGetSentinel(endMarker, out Sentinel end))
+                    return RelayResult.Fail("The server wrote the relay file but did not return its payload chunks.");
+
+                JObject transfer = JObject.Parse(end.Payload);
+                if (!(transfer["ok"]?.Value<bool>() ?? false))
+                    return RelayResult.Fail(transfer["err"]?.ToString() ?? "the server could not read the relay payload");
+
+                int encodedLength = transfer["encoded"]?.Value<int>() ?? 0;
+                int transferredBytes = transfer["transferred"]?.Value<int>() ?? 0;
+                long size = transfer["size"]?.Value<long>() ?? 0;
+                long encodedLimit = ((Math.Max(0L, maxBytes) + 1 + 2) / 3) * 4;
+                if (!TryDecodeRemotePayload(run.Sentinels, chunkMarker, encodedLength, encodedLimit, out byte[] data, out string error))
+                    return RelayResult.Fail($"The server relay transfer was incomplete: {error}");
+                if (data.Length != transferredBytes)
+                    return RelayResult.Fail("The server relay transfer length did not match its acknowledgement.");
+
+                int keep = Math.Min(Math.Max(maxBytes, 0), data.Length);
+                return new RelayResult
+                {
+                    Outcome = RelayOutcome.Ok,
+                    Content = Encoding.UTF8.GetString(data, 0, keep),
+                    Truncated = size > maxBytes,
+                };
+            }
+            catch (Exception ex)
+            {
+                return RelayResult.Fail($"Exception: {ex.Message}");
+            }
+        }
+
+        private static bool TryDecodeRemotePayload(
+            IEnumerable<Sentinel> sentinels,
+            string chunkMarker,
+            int expectedEncodedLength,
+            long maximumEncodedLength,
+            out byte[] data,
+            out string error)
+        {
+            data = [];
+            error = string.Empty;
+            if (expectedEncodedLength < 0)
+            {
+                error = "the server reported a negative payload size";
+                return false;
+            }
+            if (expectedEncodedLength > maximumEncodedLength)
+            {
+                error = $"the server reported {expectedEncodedLength} encoded characters; the requested limit permits {maximumEncodedLength}";
+                return false;
+            }
+
+            SortedDictionary<int, string> chunks = [];
+            foreach (Sentinel sentinel in sentinels)
+            {
+                if (sentinel.Marker != chunkMarker) continue;
+                int separator = sentinel.Payload.IndexOf(':');
+                if (separator <= 0 || !int.TryParse(sentinel.Payload.AsSpan(0, separator), out int offset) || offset < 1)
+                {
+                    error = "a payload chunk had an invalid offset";
+                    return false;
+                }
+                if (!chunks.TryAdd(offset, sentinel.Payload[(separator + 1)..]))
+                {
+                    error = $"payload offset {offset} was duplicated";
+                    return false;
+                }
+            }
+
+            StringBuilder encoded = new(expectedEncodedLength);
+            int expectedOffset = 1;
+            foreach ((int offset, string chunk) in chunks)
+            {
+                if (offset != expectedOffset)
+                {
+                    error = $"expected payload offset {expectedOffset}, received {offset}";
+                    return false;
+                }
+                encoded.Append(chunk);
+                expectedOffset += chunk.Length;
+            }
+            if (encoded.Length != expectedEncodedLength)
+            {
+                error = $"expected {expectedEncodedLength} encoded characters, received {encoded.Length}";
+                return false;
+            }
+
+            try
+            {
+                data = Convert.FromBase64String(encoded.ToString());
+                return true;
+            }
+            catch (FormatException ex)
+            {
+                error = $"payload was not valid Base64 ({ex.Message})";
+                return false;
+            }
+        }
+
+        private static string BuildRemoteScriptInvoker(string remotePath)
+        {
+            string path = GTermSentinels.LuaLiteral(remotePath);
+            string syntaxError = "print(\"<<GTERM\"..\":LUAERR>>\"..f..\"<<END>>\")";
+            return "local p=" + path
+                + " local d=file.Read(p,\"DATA\") file.Delete(p)"
+                + " local f=d and CompileString(util.Base64Decode(d),\"x\",false) or \"missing\""
+                + " if isstring(f) then " + syntaxError + " else f() end";
+        }
+
+        private static void AppendRemotePayloadChunks(StringBuilder sb, string encodedVariable, string chunkMarker)
+        {
+            sb.Append("for __gterm_i = 1, #").Append(encodedVariable).Append(", ")
+                .Append(RemotePayloadChunkChars).AppendLine(" do");
+            sb.Append("  ").Append(GTermSentinels.LuaEmit(chunkMarker,
+                $"tostring(__gterm_i) .. \":\" .. string.sub({encodedVariable}, __gterm_i, __gterm_i + {RemotePayloadChunkChars - 1})"))
+                .AppendLine();
+            sb.AppendLine("end");
+        }
+
+        private static string BuildRemoteReadGameFile(string path, string searchPath, int maxBytes, string chunkMarker)
+        {
+            StringBuilder sb = new();
+            sb.Append("local __gterm_path = ").AppendLine(GTermSentinels.LuaLiteral(path));
+            sb.Append("local __gterm_search = ").AppendLine(GTermSentinels.LuaLiteral(searchPath));
+            sb.AppendLine("local __gterm_data = file.Read(__gterm_path, __gterm_search)");
+            sb.AppendLine("if not isstring(__gterm_data) then");
+            sb.AppendLine($"  {GTermSentinels.LuaEmit(GTermSentinels.GameFile, "util.TableToJSON({read=false})")}");
+            sb.AppendLine("else");
+            sb.AppendLine("  local __gterm_size = #__gterm_data");
+            sb.Append("  local __gterm_payload = string.sub(__gterm_data, 1, ").Append(Math.Max(maxBytes, 0) + 1).AppendLine(")");
+            sb.AppendLine("  local __gterm_encoded = string.gsub(util.Base64Encode(__gterm_payload), \"%s\", \"\")");
+            sb.Append("  ");
+            StringBuilder chunks = new();
+            AppendRemotePayloadChunks(chunks, "__gterm_encoded", chunkMarker);
+            sb.Append(chunks.ToString().Replace(Environment.NewLine, Environment.NewLine + "  ", StringComparison.Ordinal).TrimEnd());
+            sb.AppendLine();
+            sb.AppendLine($"  {GTermSentinels.LuaEmit(GTermSentinels.GameFile, "util.TableToJSON({read=true, size=__gterm_size, encoded=#__gterm_encoded, transferred=#__gterm_payload})")}");
+            sb.AppendLine("end");
+            return sb.ToString();
+        }
+
+        private static string BuildRemoteRelayReadback(string relayPath, int maxBytes, string endMarker, string chunkMarker)
+        {
+            StringBuilder sb = new();
+            sb.AppendLine("do");
+            sb.Append("  local __gterm_relay = ").AppendLine(GTermSentinels.LuaLiteral(relayPath));
+            sb.AppendLine("  local __gterm_data = file.Read(__gterm_relay, \"DATA\")");
+            sb.AppendLine("  file.Delete(__gterm_relay)");
+            sb.AppendLine("  if not isstring(__gterm_data) then");
+            sb.AppendLine($"    {GTermSentinels.LuaEmit(endMarker, "util.TableToJSON({ok=false, err=\"relay file could not be read\"})")}");
+            sb.AppendLine("  else");
+            sb.Append("    local __gterm_payload = string.sub(__gterm_data, 1, ").Append(Math.Max(maxBytes, 0) + 1).AppendLine(")");
+            sb.AppendLine("    local __gterm_encoded = string.gsub(util.Base64Encode(__gterm_payload), \"%s\", \"\")");
+            StringBuilder chunks = new();
+            AppendRemotePayloadChunks(chunks, "__gterm_encoded", chunkMarker);
+            sb.Append(chunks.ToString().Replace(Environment.NewLine, Environment.NewLine + "    ", StringComparison.Ordinal).TrimEnd());
+            sb.AppendLine();
+            sb.AppendLine($"    {GTermSentinels.LuaEmit(endMarker, "util.TableToJSON({ok=true, size=#__gterm_data, encoded=#__gterm_encoded, transferred=#__gterm_payload})")}");
+            sb.AppendLine("  end");
+            sb.AppendLine("end");
+            return sb.ToString();
+        }
+
         private async Task<LuaScriptResult> RunScriptAsync(
             string luaSource,
             LuaRealm realm,
@@ -402,6 +806,9 @@ namespace GTerm.MCP
             CancellationToken cancellationToken,
             IReadOnlyCollection<string>? earlyExitMarkers = null)
         {
+            if (realm == LuaRealm.Server)
+                return await RunRemoteServerScriptAsync(luaSource, completionMarkers, collectionWindowMs, cancellationToken, earlyExitMarkers);
+
             if (!GmodInterop.TryGetGmodPath(out string gmodPath, false))
                 return Failed("Could not find Garry's Mod installation path");
 
