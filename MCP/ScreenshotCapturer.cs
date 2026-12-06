@@ -166,6 +166,7 @@ namespace GTerm.MCP
                 long top = Math.Clamp((long)y, 0L, srcH);
                 long right = Math.Clamp((long)x + width, 0L, srcW);
                 long bottom = Math.Clamp((long)y + height, 0L, srcH);
+                bool clamped = left != x || top != y || right != (long)x + width || bottom != (long)y + height;
                 if (right <= left || bottom <= top)
                 {
                     return new RegionResult
@@ -202,7 +203,7 @@ namespace GTerm.MCP
                     RectY = rect.Y,
                     RectWidth = rect.Width,
                     RectHeight = rect.Height,
-                    Clamped = rect != requested,
+                    Clamped = clamped,
                     Scale = scale,
                     OutWidth = outW,
                     OutHeight = outH,
