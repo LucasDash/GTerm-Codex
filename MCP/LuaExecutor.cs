@@ -614,9 +614,10 @@ namespace GTerm.MCP
 
             try
             {
-                // Keep early returns inside the builder's own block so the relay readback still
-                // runs after a package loader reports a refusal.
-                string source = "do\n" + buildLua(relayRel) + "\nend\n"
+                // Give the builder a return boundary. Lua's do/end blocks do not isolate return,
+                // so a refusal return must leave this function and continue into relay readback.
+                string source = "local function __gterm_build_relay_payload()\n" + buildLua(relayRel)
+                    + "\nend\n__gterm_build_relay_payload()\n"
                     + BuildRemoteRelayReadback(relayRel, maxBytes, endMarker, chunkMarker);
                 LuaScriptResult run = await RunScriptAsync(source, LuaRealm.Server, [endMarker], collectionWindowMs,
                     cancellationToken, earlyExitMarkers: [endMarker]);
