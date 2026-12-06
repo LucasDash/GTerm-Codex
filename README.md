@@ -116,6 +116,10 @@ This check is independent of their optional secrets; it does not authenticate
 GTerm's separate native module TCP connection or protect against other
 processes on the same host.
 
+For operational guidance, see [AGENTS.md](AGENTS.md) and the
+[server workflow](docs/agent-bridge-server-workflow.md). Server tools require a
+reachable server Lua realm; enabling a package does not create that connection.
+
 **Available Tools:**
 - `get_game_status` - Report whether GMod is connected, in a session, and which Lua realms can run code right now (map, gamemode, players). Works even while GMod is closed. Agents should call this first.
 - `run_gmod_command` - Execute a console command and capture its output
