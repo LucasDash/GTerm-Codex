@@ -26,6 +26,7 @@ function p:IsBot() return false end
 function IsValid(x) return x~=nil and x.valid==true end
 function istable(x) return type(x)=='table' end
 function isstring(x) return type(x)=='string' end
+function isnumber(x) return type(x)=='number' end
 function isfunction(x) return type(x)=='function' end
 player={GetHumans=function() return {p} end}
 game={GetMap=function() return 'test_map' end}
@@ -36,7 +37,7 @@ local hooks={Think={one=function() end,two=true},Tick={three=true}}
 hook={GetTable=function() return hooks end}
 function hook.Add(event,id,fn) hooks[event]=hooks[event] or {};hooks[event][id]=fn end
 function hook.Remove(event,id) if hooks[event] then hooks[event][id]=nil end end
-util={TableToJSON=function(t) snapshot=t return 'json' end,CRC=function() return '123' end}
+util={TableToJSON=function(t) snapshot=t return 'json' end,CRC=function() return '123' end,SHA256=function() return string.rep('a',64) end}
 timer={active={},fail=false,silent=false}
 function timer.Create(name,seconds,count,fn) if timer.fail then error('timer_error') end if not timer.silent then timer.active[name]=fn end end
 function timer.Exists(name) return timer.active[name]~=nil end
@@ -58,7 +59,7 @@ for label, module in (("Lua 5.1", lua51), ("LuaJIT", luajit21)):
         raise AssertionError("Expected " + message)
 
     run(scripts["snapshot"])
-    run("assert(snapshot.playerCount==1 and snapshot.players[1].userId==7 and snapshot.hookEvents==2 and snapshot.hookHandlers==3)")
+    run("assert(snapshot.playerCount==1 and snapshot.players[1].userId==7 and snapshot.players[1].playerToken==string.rep('a',64)..':1' and snapshot.hookEvents==3 and snapshot.hookHandlers==4)")
     run(scripts["hookInspect"])
     run("assert(snapshot.event=='Think' and snapshot.total==2 and #snapshot.entries==1 and snapshot.entries[1].id=='one' and snapshot.omitted==1)")
     run(scripts["chat"])
@@ -77,22 +78,22 @@ for label, module in (("Lua 5.1", lua51), ("LuaJIT", luajit21)):
     run(scripts["monitorStart"])
     run("timer.Fire('GTerm.ChatMonitor.Timeout');assert(GTermChatMonitor==nil and not hook.GetTable().PlayerSay['GTerm.ChatMonitor'])")
     run(scripts["hold"])
-    run("assert(p.frozen and timer.Exists('GTermPlayerHold_7'))")
+    run("holdName='GTermPlayerHold_'..string.rep('a',64)..':1';assert(p.frozen and timer.Exists(holdName))")
     rejects(scripts["hold"], "hold_already_active")
     run(scripts["release"])
-    run("assert(not p.frozen and not timer.Exists('GTermPlayerHold_7'))")
+    run("assert(not p.frozen and not timer.Exists(holdName))")
     rejects(scripts["release"], "no_owned_hold")
     run(scripts["hold"])
-    run("timer.Fire('GTermPlayerHold_7');assert(not p.frozen)")
+    run("timer.Fire(holdName);assert(not p.frozen)")
     run("p.frozen=true")
     rejects(scripts["hold"], "player_already_frozen")
     run("assert(p.frozen);p.frozen=false;timer.fail=true")
     rejects(scripts["hold"], "timer_error")
-    run("assert(not p.frozen and not timer.Exists('GTermPlayerHold_7'));timer.fail=false;timer.silent=true")
+    run("assert(not p.frozen and not timer.Exists(holdName));timer.fail=false;timer.silent=true")
     rejects(scripts["hold"], "timer_creation_failed")
     run("assert(not p.frozen);timer.silent=false")
     run(scripts["hold"])
-    run("local old=p;old.valid=false;p={valid=true,frozen=true,id=7,UserID=old.UserID,IsFrozen=old.IsFrozen,Freeze=old.Freeze};timer.Fire('GTermPlayerHold_7');assert(p.frozen)")
+    run("local old=p;old.valid=false;p={valid=true,frozen=true,id=7,UserID=old.UserID,IsFrozen=old.IsFrozen,Freeze=old.Freeze};timer.Fire(holdName);assert(p.frozen)")
     run("p.valid=false")
     rejects(scripts["chat"], "player_not_found")
     print(label + ": snapshot, chat, bounded monitor, timeout, release, refusal, cleanup and stale-player checks passed")
