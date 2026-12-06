@@ -180,7 +180,8 @@ namespace GTerm.MCP
             int? customCollectionWindowMs = null,
             IReadOnlyCollection<string>? completionMarkers = null,
             int firstOutputGraceMs = DefaultFirstOutputGraceMs,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? logLabel = null)
         {
             if (!this.Listener.IsConnected)
             {
@@ -199,7 +200,7 @@ namespace GTerm.MCP
 
             try
             {
-                LocalLogger.WriteLine($"Executing command: {command}");
+                LocalLogger.WriteLine($"Executing command: {logLabel ?? command}");
 
                 await this.Listener.WriteMessage(command);
 
