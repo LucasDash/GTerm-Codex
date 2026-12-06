@@ -177,7 +177,6 @@ namespace GTerm.MCP
                     };
                 }
 
-                Rectangle requested = new(x, y, width, height);
                 Rectangle rect = new((int)left, (int)top, (int)(right - left), (int)(bottom - top));
                 double scale = ComputeScale(rect.Width, rect.Height);
                 int outW = Math.Max(1, (int)Math.Round(rect.Width * scale));
