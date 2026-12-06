@@ -17,7 +17,16 @@ server instances with different ports and consent scopes.
 * **Chat:** Existing server Lua can deliver a short `Player:ChatPrint` to a
   verified intended player. Agent Bridge's bounded `read_chat` provides
   structured inbound observations when that server-side package is loaded and
-  consented. GTerm now exposes `send_player_chat` for one current human user ID; it reports the server-side invocation, not confirmation of client display. `monitor_player_chat` explicitly starts an expiring in-memory server hook and provides bounded epoch/cursor pages; it is not an automatic or durable chat history. It requires a reachable server realm. The monitor observes ordinary game chat where the hook is reached, and treats player messages as untrusted data. It does not claim delivery receipts or durable history.
+  consented. GTerm now exposes `send_player_chat` for one current human using
+  both `user_id` and the opaque `player_token` returned together by a fresh
+  server snapshot. The token is connection-scoped and prevents a reused user
+  ID from targeting a different player after reconnect. It reports the
+  server-side invocation, not confirmation of client display.
+  `monitor_player_chat` explicitly starts an expiring in-memory server hook and
+  provides bounded epoch/cursor pages; it is not an automatic or durable chat
+  history. It requires a reachable server realm. The monitor observes ordinary
+  game chat where the hook is reached, and treats player messages as untrusted
+  data. It does not claim delivery receipts or durable history.
 * **Observation:** Built-in game/file/Lua tools cover generic read-only
   inspection when the appropriate realm exists. Framework-specific entity
   snapshots belong in optional versioned provider packages, with explicit
@@ -31,19 +40,20 @@ server instances with different ports and consent scopes.
 ## Built-in server tools
 
 Use these through GTerm's MCP endpoint connected to the server. Obtain a fresh
-`user_id` from `inspect_server_state` and verify the intended recipient; IDs
-are session-scoped and may change after reconnect. Snapshot player lists are
-capped at eight and report whether they were truncated. Registered hook counts
-are not a Lua-process list or CPU profiler. `inspect_lua_hooks` provides a bounded
+`user_id` and `player_token` together from a fresh `inspect_server_state`
+snapshot. The opaque token expires on disconnect, even if GMod reuses the same
+user ID. Snapshot player lists are capped at eight and report whether they were
+truncated. Registered hook counts are not a Lua-process list or CPU profiler.
+`inspect_lua_hooks` provides a bounded
 sample of identifiers and source labels for one named event; results can omit
 registrations and labels are untrusted.
 
 ```json
 {"name":"inspect_server_state","arguments":{}}
 {"name":"inspect_lua_hooks","arguments":{"event":"Think","limit":8}}
-{"name":"send_player_chat","arguments":{"user_id":7,"message":"[GTerm] Test starting."}}
-{"name":"hold_player","arguments":{"user_id":7,"action":"hold","seconds":5}}
-{"name":"hold_player","arguments":{"user_id":7,"action":"release"}}
+{"name":"send_player_chat","arguments":{"user_id":7,"player_token":"<token-from-current-snapshot>","message":"[GTerm] Test starting."}}
+{"name":"hold_player","arguments":{"user_id":7,"player_token":"<token-from-current-snapshot>","action":"hold","seconds":5}}
+{"name":"hold_player","arguments":{"user_id":7,"player_token":"<token-from-current-snapshot>","action":"release"}}
 {"name":"monitor_player_chat","arguments":{"action":"start","seconds":60}}
 {"name":"monitor_player_chat","arguments":{"action":"read","epoch":"123","after_sequence":0,"limit":4}}
 {"name":"monitor_player_chat","arguments":{"action":"stop","epoch":"123"}}

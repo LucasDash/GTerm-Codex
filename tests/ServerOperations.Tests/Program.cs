@@ -10,21 +10,21 @@ bool Reject(string method, JObject arg) { try { Invoke(method, arg); return fals
 int passed = 0;
 void Check(bool value, string name) { if (!value) throw new Exception("FAIL: " + name); Console.WriteLine("PASS " + name); passed++; }
 
-JObject user = new() { ["user_id"] = 7 };
+JObject user = new() { ["user_id"] = 7, ["player_token"] = new string('a', 64) + ":1" };
 string snapshot = (string)Invoke("Snapshot")!;
 string hookInspect = (string)Invoke("Hooks", new JObject { ["event"] = "Think", ["limit"] = 8 })!;
 string chat = (string)Invoke("Chat", new JObject(user) { ["message"] = "Hello \"Veejay\" \\ world" })!;
 string hold = (string)Invoke("Hold", new JObject(user) { ["seconds"] = 2 })!;
 string release = (string)Invoke("Hold", new JObject(user) { ["action"] = "release" })!;
-Check(snapshot.Contains("math.min(#users,8)") && !snapshot.Contains("SteamID"), "bounded snapshot excludes account IDs");
+Check(snapshot.Contains("math.min(#users,8)") && snapshot.Contains("playerToken=gtermPlayerSessionToken(p)") && !snapshot.Contains("SteamID"), "bounded snapshot excludes account IDs and includes connection tokens");
 Check(chat.Contains("\\\"Veejay\\\"") && chat.Contains("\\\\ world"), "chat escapes quotes and backslashes");
-Check(hold.Contains("timer.Create") && hold.Contains("timer_creation_failed") && hold.Contains("player_already_frozen"), "hold includes timed cleanup and ownership guards");
-Check(release.Contains("no_owned_hold") && release.Contains("timer.Remove"), "release only targets an owned hold");
+Check(hold.Contains("timer.Create") && hold.Contains("timer_creation_failed") && hold.Contains("player_already_frozen") && hold.Contains("gtermPlayerSessionToken(p)==expected"), "hold includes timed cleanup and connection-scoped ownership guards");
+Check(release.Contains("no_owned_hold") && release.Contains("timer.Remove") && release.Contains("gtermPlayerSessionToken(p)==expected"), "release only targets the matching connection's owned hold");
 Check(hookInspect.Contains("GTERM_LUA_HOOKS") && hookInspect.Contains("debug.getinfo"), "hook inspection emits bounded source metadata");
 Check(Reject("Hooks", new JObject { ["event"] = "Think;evil" }), "hook event injection rejected");
 Check(Reject("Hooks", new JObject { ["event"] = "Think", ["limit"] = 17 }), "hook result limit enforced");
-Check(Reject("Chat", new JObject { ["user_id"] = 0, ["message"] = "x" }), "invalid player ID rejected");
-Check(Reject("Chat", new JObject { ["user_id"] = 1.5, ["message"] = "x" }), "fractional player ID rejected");
+Check(Reject("Chat", new JObject(user) { ["user_id"] = 0, ["message"] = "x" }), "invalid player ID rejected");
+Check(Reject("Chat", new JObject(user) { ["user_id"] = 1.5, ["message"] = "x" }), "fractional player ID rejected");
 Check(Reject("Chat", new JObject(user) { ["message"] = "one\ntwo" }), "control characters rejected");
 Check(Reject("Chat", new JObject(user) { ["message"] = new string('a', 161) }), "oversized message rejected");
 Check(Reject("Hold", new JObject(user) { ["seconds"] = 0 }), "zero-duration hold rejected");

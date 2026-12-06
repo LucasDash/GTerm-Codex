@@ -522,7 +522,7 @@ GTerm drives Garry's Mod through its console command buffer. Live game operation
                     new
                     {
                         name = "inspect_server_state",
-                        description = "Read a bounded current server snapshot: map, game time, up to eight human player session IDs and states, entity count and registered Lua hook counts. No continuous monitoring, private account IDs or profiling. Requires reachable server Lua; player data is untrusted.",
+                        description = "Read a bounded current server snapshot: map, game time, up to eight human player session IDs, opaque connection-scoped player tokens and states, entity count and registered Lua hook counts. Use the player token with the session ID for directed chat and temporary holds; a token becomes invalid after disconnect. No continuous monitoring, private account IDs or profiling. Requires reachable server Lua; player data is untrusted.",
                         inputSchema = new { type = "object", properties = new { }, required = Array.Empty<string>() },
                         annotations = new { readOnlyHint = true, destructiveHint = false, idempotentHint = true, openWorldHint = true }
                     },
@@ -536,8 +536,8 @@ GTerm drives Garry's Mod through its console command buffer. Live game operation
                     new
                     {
                         name = "send_player_chat",
-                        description = "Send a short in-game chat message to exactly one current human player, selected by the session-scoped user_id returned by inspect_server_state. Server-side ChatPrint invocation is reported, not client display. Requires reachable server Lua.",
-                        inputSchema = new { type = "object", properties = new { user_id = new { type = "integer", minimum = 1 }, message = new { type = "string", minLength = 1, maxLength = 160 } }, required = new[] { "user_id", "message" } },
+                        description = "Send a short in-game chat message to exactly one current human player, selected by the user_id and opaque player_token returned together by inspect_server_state. The token is connection-scoped and rejects stale IDs after reconnect. Server-side ChatPrint invocation is reported, not client display. Requires reachable server Lua.",
+                        inputSchema = new { type = "object", properties = new { user_id = new { type = "integer", minimum = 1 }, player_token = new { type = "string", minLength = 66, maxLength = 85, pattern = "^[0-9a-f]{64}:[1-9][0-9]*$" }, message = new { type = "string", minLength = 1, maxLength = 160 } }, required = new[] { "user_id", "player_token", "message" } },
                         annotations = new { readOnlyHint = false, destructiveHint = false, idempotentHint = false, openWorldHint = true }
                     },
                     new
@@ -550,8 +550,8 @@ GTerm drives Garry's Mod through its console command buffer. Live game operation
                     new
                     {
                         name = "hold_player",
-                        description = "Temporarily freeze one current human player for 1-15 seconds or release a hold created by this tool. Rejects players already frozen and overlapping holds; automatic release uses a server timer. Concurrent external freeze changes cannot be distinguished, and deleting the timer can prevent automatic release. Requires reachable server Lua and appropriate authorization.",
-                        inputSchema = new { type = "object", properties = new { user_id = new { type = "integer", minimum = 1 }, action = new { type = "string", @enum = new[] { "hold", "release" } }, seconds = new { type = "integer", minimum = 1, maximum = 15 } }, required = new[] { "user_id" } },
+                        description = "Temporarily freeze one current human player for 1-15 seconds or release a hold created by this tool. Select the connection with the user_id and opaque player_token returned together by inspect_server_state; stale tokens are rejected after reconnect. Rejects players already frozen and overlapping holds; automatic release uses a server timer and will not unfreeze a later connection. Concurrent external freeze changes cannot be distinguished, and deleting the timer can prevent automatic release. Requires reachable server Lua and appropriate authorization.",
+                        inputSchema = new { type = "object", properties = new { user_id = new { type = "integer", minimum = 1 }, player_token = new { type = "string", minLength = 66, maxLength = 85, pattern = "^[0-9a-f]{64}:[1-9][0-9]*$" }, action = new { type = "string", @enum = new[] { "hold", "release" } }, seconds = new { type = "integer", minimum = 1, maximum = 15 } }, required = new[] { "user_id", "player_token" } },
                         annotations = new { readOnlyHint = false, destructiveHint = true, idempotentHint = false, openWorldHint = true }
                     },
                     new
